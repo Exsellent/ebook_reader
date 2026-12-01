@@ -1,29 +1,45 @@
+"""
+ReadAloud - Flask backend (runs locally, on Vercel and on Railway).
+
+Speech:      edge-tts (Microsoft Edge "Read Aloud" neural voices)
+Translation: Google web translate through deep-translator (default, no key),
+             or Azure Translator when AZURE_TRANSLATOR_KEY is set:
+               AZURE_TRANSLATOR_KEY      subscription key
+               AZURE_TRANSLATOR_REGION   resource region, e.g. westeurope
+                                         (leave empty for a global resource)
+               AZURE_TRANSLATOR_ENDPOINT optional, default
+                                         https://api.cognitive.microsofttranslator.com
+
+Diagnostics: GET /api/health          -> installed edge-tts version, provider
+             GET /api/health?probe=1  -> also runs one tiny speech request
+"""
+
 import asyncio
-import tempfile
 import os
-import threading
-import zipfile
-import xml.etree.ElementTree as ET
 import re
-from flask import Flask, render_template, request, jsonify, send_file
+import sys
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import OrderedDict
+from importlib.metadata import PackageNotFoundError, version as pkg_version
+
+import aiohttp
 import edge_tts
+import requests
 from deep_translator import GoogleTranslator
+from deep_translator.exceptions import TooManyRequests
+from edge_tts.exceptions import NoAudioReceived
+from flask import Flask, Response, jsonify, render_template, request
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB upload limit
+# Vercel itself rejects request bodies above 4.5 MB (HTTP 413); this limit only
+# matters when the app runs locally or on Railway.
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
 
 # ── helpers ──────────────────────────────────────────────────────────────────
-
-def cleanup_file(path: str, delay: int = 300):
-    def _del():
-        import time
-        time.sleep(delay)
-        try:
-            os.unlink(path)
-        except Exception:
-            pass
-    threading.Thread(target=_del, daemon=True).start()
-
 
 def rate_str(value: int) -> str:
     return f"+{value}%" if value >= 0 else f"{value}%"
@@ -37,6 +53,14 @@ def clean_text(text: str) -> str:
     """Normalise whitespace inside a paragraph."""
     text = re.sub(r"[ \t]+", " ", text)
     return text.strip()
+
+
+def json_error(message: str, code: str, status: int, **extra):
+    body = {"error": message, "code": code, **extra}
+    resp = jsonify(body)
+    resp.status_code = status
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 # ── EPUB parser ───────────────────────────────────────────────────────────────
@@ -224,6 +248,221 @@ def parse_fb2(file_bytes: bytes) -> dict:
     return {"title": title, "paragraphs": paragraphs}
 
 
+# ── speech (edge-tts) ─────────────────────────────────────────────────────────
+
+# edge-tts splits long text internally. The cap keeps one response well below
+# Vercel's 4.5 MB response limit (about 6 KB of MP3 per second of speech).
+MAX_TTS_CHARS = 8000
+TTS_TIMEOUT_S = 55
+
+
+def edge_tts_version() -> str:
+    try:
+        return pkg_version("edge-tts")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+async def _synthesize(text: str, voice: str, rate: str, pitch: str) -> bytes:
+    """Collect the MP3 in memory: no temp files, nothing to clean up."""
+    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+    audio = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    return bytes(audio)
+
+
+def synthesize(text: str, voice: str, rate: str, pitch: str) -> bytes:
+    async def _run():
+        return await asyncio.wait_for(
+            _synthesize(text, voice, rate, pitch), TTS_TIMEOUT_S
+        )
+
+    return asyncio.run(_run())
+
+
+def describe_tts_error(exc: Exception) -> tuple[int, dict]:
+    """Turn an exception into (HTTP status, JSON body) the UI can show as is."""
+    ver = edge_tts_version()
+    if isinstance(exc, aiohttp.ClientResponseError) and exc.status == 403:
+        return 502, {
+            "error": (
+                f"Microsoft rejected the speech request (HTTP 403). edge-tts {ver} "
+                "is installed; if it is outdated, run `pip install -U edge-tts` "
+                "(or raise the edge-tts line in requirements.txt) and redeploy."
+            ),
+            "code": "tts_forbidden",
+            "edge_tts": ver,
+        }
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return 504, {
+            "error": "The speech service did not answer in time. Try again.",
+            "code": "tts_timeout",
+            "edge_tts": ver,
+        }
+    if isinstance(exc, NoAudioReceived):
+        return 502, {
+            "error": f"The speech service returned no audio: {exc}",
+            "code": "tts_no_audio",
+            "edge_tts": ver,
+        }
+    return 502, {
+        "error": f"{type(exc).__name__}: {exc}",
+        "code": "tts_failed",
+        "edge_tts": ver,
+    }
+
+
+_voices_cache = {"at": 0.0, "data": None}
+VOICES_TTL_S = 6 * 3600
+
+
+def load_voices() -> dict:
+    now = time.time()
+    if _voices_cache["data"] is not None and now - _voices_cache["at"] < VOICES_TTL_S:
+        return _voices_cache["data"]
+
+    voices = asyncio.run(edge_tts.list_voices())
+    grouped: dict[str, list] = {}
+    for v in sorted(voices, key=lambda x: x["Locale"]):
+        grouped.setdefault(v["Locale"], []).append({
+            "name":    v["ShortName"],
+            "display": v["FriendlyName"],
+            "gender":  v["Gender"],
+            "locale":  v["Locale"],
+        })
+    _voices_cache.update(at=now, data=grouped)
+    return grouped
+
+
+# ── translation ───────────────────────────────────────────────────────────────
+
+TRANSLATE_CHUNK = 4500  # deep-translator accepts at most 5000 characters per call
+_LANG_RE = re.compile(r"^(auto|[A-Za-z]{2,3}(-[A-Za-z]{2,4})?)$")
+_AZURE_CODES = {"zh-CN": "zh-Hans", "zh-TW": "zh-Hant"}
+
+_tr_cache: "OrderedDict[tuple, str]" = OrderedDict()
+_tr_cache_lock = threading.Lock()
+_TR_CACHE_MAX = 2000
+
+
+class TranslateError(Exception):
+    def __init__(self, message: str, code: str, status: int = 502,
+                 retry_after: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+        self.retry_after = retry_after
+
+
+def translate_provider() -> str:
+    return "azure" if os.environ.get("AZURE_TRANSLATOR_KEY") else "google"
+
+
+def _retry_after(headers, default: int = 30) -> int:
+    try:
+        return max(1, min(int(headers.get("Retry-After", default)), 300))
+    except (TypeError, ValueError):
+        return default
+
+
+def _google_translate(text: str, source: str, target: str) -> str:
+    try:
+        # An empty result means "nothing to translate" (already in the target
+        # language, digits only): keep the original text.
+        return GoogleTranslator(source=source, target=target).translate(text) or text
+    except TooManyRequests:
+        raise TranslateError(
+            "Google is rate-limiting this server (HTTP 429). Wait a minute and "
+            "try again, or set AZURE_TRANSLATOR_KEY to use Azure Translator.",
+            "rate_limited", 429, retry_after=30,
+        ) from None
+    except Exception as exc:  # network errors, parsing errors, unsupported language
+        raise TranslateError(f"{type(exc).__name__}: {exc}", "translate_failed", 502) from None
+
+
+def _azure_translate(text: str, source: str, target: str) -> str:
+    endpoint = os.environ.get(
+        "AZURE_TRANSLATOR_ENDPOINT", "https://api.cognitive.microsofttranslator.com"
+    ).rstrip("/")
+    params = {"api-version": "3.0", "to": _AZURE_CODES.get(target, target)}
+    if source != "auto":
+        params["from"] = _AZURE_CODES.get(source, source)
+    headers = {
+        "Ocp-Apim-Subscription-Key": os.environ["AZURE_TRANSLATOR_KEY"],
+        "Content-Type": "application/json; charset=UTF-8",
+    }
+    region = os.environ.get("AZURE_TRANSLATOR_REGION", "").strip()
+    if region:
+        headers["Ocp-Apim-Subscription-Region"] = region
+
+    try:
+        r = requests.post(f"{endpoint}/translate", params=params, headers=headers,
+                          json=[{"Text": text}], timeout=15)
+    except requests.RequestException as exc:
+        raise TranslateError(f"Azure Translator is unreachable: {exc}",
+                             "translate_failed", 502) from None
+
+    if r.status_code == 429:
+        raise TranslateError("Azure Translator rate limit reached.", "rate_limited",
+                             429, retry_after=_retry_after(r.headers))
+    if r.status_code in (401, 403):
+        raise TranslateError(
+            "Azure Translator rejected the request: wrong key or region, or the "
+            "monthly free quota is used up.", "translate_auth", 502)
+    if not r.ok:
+        raise TranslateError(f"Azure Translator error: HTTP {r.status_code}",
+                             "translate_failed", 502)
+    try:
+        return r.json()[0]["translations"][0]["text"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise TranslateError("Unexpected response from Azure Translator.",
+                             "translate_failed", 502) from None
+
+
+def split_for_translation(text: str, limit: int = TRANSLATE_CHUNK) -> list[str]:
+    """Split at sentence boundaries into pieces of at most `limit` characters."""
+    pieces: list[str] = []
+    buf = ""
+    for sentence in re.split(r"(?<=[.!?\u2026])\s+", text):
+        while len(sentence) > limit:  # no punctuation at all: cut hard
+            if buf:
+                pieces.append(buf)
+                buf = ""
+            pieces.append(sentence[:limit])
+            sentence = sentence[limit:]
+        if buf and len(buf) + 1 + len(sentence) > limit:
+            pieces.append(buf)
+            buf = sentence
+        else:
+            buf = f"{buf} {sentence}" if buf else sentence
+    if buf:
+        pieces.append(buf)
+    return pieces
+
+
+def translate_text(text: str, source: str, target: str) -> tuple[str, str, bool]:
+    """Return (translation, provider, served_from_cache)."""
+    provider = translate_provider()
+    key = (provider, source, target, text)
+    with _tr_cache_lock:
+        hit = _tr_cache.get(key)
+        if hit is not None:
+            _tr_cache.move_to_end(key)
+            return hit, provider, True
+
+    backend = _azure_translate if provider == "azure" else _google_translate
+    pieces = [text] if len(text) <= TRANSLATE_CHUNK else split_for_translation(text)
+    translated = " ".join(backend(p, source, target) for p in pieces).strip()
+
+    with _tr_cache_lock:
+        _tr_cache[key] = translated
+        while len(_tr_cache) > _TR_CACHE_MAX:
+            _tr_cache.popitem(last=False)
+    return translated, provider, False
+
+
 # ── routes ────────────────────────────────────────────────────────────────────
 
 @app.route("/")
@@ -231,22 +470,44 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/api/health")
+def health():
+    info = {
+        "ok": True,
+        "edge_tts": edge_tts_version(),
+        "python": sys.version.split()[0],
+        "translate_provider": translate_provider(),
+    }
+    if request.args.get("probe"):
+        started = time.time()
+        try:
+            audio = synthesize("Hello.", "en-US-AriaNeural", "+0%", "+0Hz")
+            info["tts_probe"] = {"ok": True, "bytes": len(audio),
+                                 "seconds": round(time.time() - started, 2)}
+        except Exception as exc:
+            _, body = describe_tts_error(exc)
+            info["ok"] = False
+            info["tts_probe"] = {"ok": False, **body}
+            resp = jsonify(info)
+            resp.status_code = 502
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+    resp = jsonify(info)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/api/voices")
 def get_voices():
-    async def _fetch():
-        return await edge_tts.list_voices()
-
-    voices = asyncio.run(_fetch())
-    grouped: dict[str, list] = {}
-    for v in sorted(voices, key=lambda x: x["Locale"]):
-        locale = v["Locale"]
-        grouped.setdefault(locale, []).append({
-            "name":    v["ShortName"],
-            "display": v["FriendlyName"],
-            "gender":  v["Gender"],
-            "locale":  locale,
-        })
-    return jsonify(grouped)
+    try:
+        grouped = load_voices()
+    except Exception as exc:
+        status, body = describe_tts_error(exc)
+        return json_error(body["error"], body["code"], status)
+    resp = jsonify(grouped)
+    # The voice list barely changes: let the browser and Vercel's CDN keep it.
+    resp.headers["Cache-Control"] = "public, max-age=3600, s-maxage=86400"
+    return resp
 
 
 @app.route("/api/upload", methods=["POST"])
@@ -277,66 +538,54 @@ def upload():
 
 @app.route("/api/tts", methods=["POST"])
 def tts():
-    data  = request.get_json(force=True)
-    text  = (data.get("text")  or "").strip()
-    voice = data.get("voice",  "en-US-AriaNeural")
-    rate  = rate_str(int(data.get("rate",  0)))
-    pitch = pitch_str(int(data.get("pitch", 0)))
+    data  = request.get_json(silent=True) or {}
+    text  = (data.get("text") or "").strip()
+    voice = data.get("voice") or "en-US-AriaNeural"
+    try:
+        rate  = rate_str(int(data.get("rate", 0)))
+        pitch = pitch_str(int(data.get("pitch", 0)))
+    except (TypeError, ValueError):
+        return json_error("rate and pitch must be integers", "bad_request", 400)
 
     if not text:
-        return jsonify({"error": "No text"}), 400
-
-    async def _gen():
-        comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
-        fd, path = tempfile.mkstemp(suffix=".mp3")
-        os.close(fd)
-        await comm.save(path)
-        return path
+        return json_error("No text", "bad_request", 400)
+    if len(text) > MAX_TTS_CHARS:
+        return json_error(
+            f"Paragraph is too long for speech ({len(text)} > {MAX_TTS_CHARS} characters)",
+            "too_long", 400)
 
     try:
-        path = asyncio.run(_gen())
+        audio = synthesize(text, voice, rate, pitch)
     except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
+        status, body = describe_tts_error(exc)
+        return json_error(body.pop("error"), body.pop("code"), status, **body)
 
-    cleanup_file(path, delay=600)
-    return send_file(path, mimetype="audio/mpeg")
+    return Response(audio, mimetype="audio/mpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/api/translate", methods=["POST"])
 def translate():
-    data   = request.get_json(force=True)
-    text   = (data.get("text")   or "").strip()
-    source = data.get("source",  "auto")
-    target = data.get("target",  "ru")
+    data   = request.get_json(silent=True) or {}
+    text   = (data.get("text") or "").strip()
+    source = data.get("source") or "auto"
+    target = data.get("target") or "ru"
 
     if not text:
-        return jsonify({"translated": ""})
-
-    MAX = 4500
-
-    def _translate_chunk(chunk: str) -> str:
-        return GoogleTranslator(source=source, target=target).translate(chunk) or ""
+        return jsonify({"translated": "", "provider": translate_provider()})
+    if not (isinstance(source, str) and isinstance(target, str)
+            and _LANG_RE.match(source) and _LANG_RE.match(target)):
+        return json_error("Invalid language code", "bad_request", 400)
 
     try:
-        if len(text) <= MAX:
-            return jsonify({"translated": _translate_chunk(text)})
+        translated, provider, cached = translate_text(text, source, target)
+    except TranslateError as exc:
+        extra = {"retry_after": exc.retry_after} if exc.retry_after else {}
+        resp = json_error(str(exc), exc.code, exc.status, **extra)
+        if exc.retry_after:
+            resp.headers["Retry-After"] = str(exc.retry_after)
+        return resp
 
-        chunks, buf = [], ""
-        for sentence in text.split(". "):
-            candidate = buf + sentence + ". "
-            if len(candidate) > MAX and buf:
-                chunks.append(buf.strip())
-                buf = sentence + ". "
-            else:
-                buf = candidate
-        if buf:
-            chunks.append(buf.strip())
-
-        translated = " ".join(_translate_chunk(c) for c in chunks if c)
-        return jsonify({"translated": translated})
-
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
+    return jsonify({"translated": translated, "provider": provider, "cached": cached})
 
 
 # ── entry point ───────────────────────────────────────────────────────────────
@@ -345,10 +594,9 @@ if __name__ == "__main__":
     import webbrowser
 
     def _open():
-        import time
         time.sleep(1.5)
         webbrowser.open("http://localhost:5000")
 
     threading.Thread(target=_open, daemon=True).start()
-    print("\n🔊  ReadAloud starting → http://localhost:5000\n")
+    print("\n\U0001F50A  ReadAloud starting \u2192 http://localhost:5000\n")
     app.run(debug=False, port=5000, host="0.0.0.0")
