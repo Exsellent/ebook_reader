@@ -198,6 +198,9 @@ header {
   display: none;
 }
 .para-translation.visible { display: block; }
+.para-translation.visible:empty { display: none; }   /* not translated yet */
+.para-translation.is-error { color: #e05fa0; font-size: .85em; font-family: var(--font-ui); }
+.pib.pib-tr.is-error { color: #e05fa0; }
 
 /* ── Bottom controls ── */
 #controls {
@@ -577,6 +580,7 @@ const S = {
   translateEnabled: false,
   translationCache: {},    // index → translated text
   audioQueue: null,        // current Audio element
+  playToken: 0,            // bumped on every play/stop so stale loads can be ignored
   preloaded: null,         // { audio, index }
   voices: {},
   settings: {
@@ -615,12 +619,16 @@ const scrollToggle   = $('scrollToggle');
 const langSelect     = $('langSelect');
 
 // ── Utilities ─────────────────────────────────────────────────────────────
+let toastTimer = null;
 function toast(msg, dur = 2500) {
   const el = $('toast');
   el.textContent = msg;
   el.classList.add('show');
-  setTimeout(() => el.classList.remove('show'), dur);
+  clearTimeout(toastTimer);          // a newer toast must not be hidden by an older timer
+  toastTimer = setTimeout(() => el.classList.remove('show'), dur);
 }
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function splitParagraphs(text) {
   return text.split(/\n{2,}|\r\n{2,}/)
@@ -754,7 +762,15 @@ $('openFileBtn').addEventListener('click', async () => {
 
   try {
     const r = await fetch('/api/upload', { method: 'POST', body: fd });
-    const data = await r.json();
+    if (r.status === 413) {
+      $('uploadProgress').classList.remove('visible');
+      $('openFileBtn').disabled = false;
+      toast('File is too large for the hosted version (limit about 4.5 MB). Run the app locally for bigger books.', 7000);
+      return;
+    }
+    let data;
+    try { data = await r.json(); }
+    catch (_) { throw new Error(`unexpected server response (HTTP ${r.status})`); }
     $('uploadProgress').classList.remove('visible');
 
     if (data.error) {
@@ -787,6 +803,7 @@ $('startBtn').addEventListener('click', () => {
 });
 
 function loadBook(paras, title) {
+  trCancelAll();                     // queued translations belong to the previous book
   S.paragraphs = paras;
   S.currentIndex = 0;
   S.translationCache = {};
@@ -802,6 +819,7 @@ function loadBook(paras, title) {
 
   updateProgress();
   scrollToActive(false);
+  if (S.translateEnabled) { trHydrate(); ensureTranslations(0); }
   toast(`📖 Loaded ${paras.length} paragraphs`);
 }
 
@@ -852,13 +870,14 @@ function renderParagraphs() {
     trB.textContent = '\ud83c\udf0d'; // 🌍
     trB.addEventListener('click', e => {
       e.stopPropagation();
-      // toggle: if translation visible → hide, else fetch & show
-      const trEl = $(`tr-${i}`);
-      if (trEl.classList.contains('visible')) {
-        trEl.classList.remove('visible');
+      const node = $(`tr-${i}`);
+      if (node.classList.contains('is-loading')) return;            // already on its way
+      const shown = node.classList.contains('visible') && node.textContent && !node.classList.contains('is-error');
+      if (shown) {                                                   // second click hides it
+        node.classList.remove('visible');
         trB.classList.remove('is-translated');
       } else {
-        translateParagraphInline(i);
+        translateParagraphInline(i);                                 // first click, or retry after an error
       }
     });
 
@@ -907,41 +926,6 @@ function syncAllInlinePlayBtns() {
   });
 }
 
-// Per-paragraph translate (inline button version — always shows result)
-async function translateParagraphInline(index) {
-  const trB  = $(`pib-tr-${index}`);
-  const trEl = $(`tr-${index}`);
-  if (!trEl || !trB) return;
-
-  if (S.translationCache[index] !== undefined) {
-    trEl.textContent = S.translationCache[index];
-    trEl.classList.add('visible');
-    trB.classList.add('is-translated');
-    return;
-  }
-
-  trB.classList.add('is-loading');
-  trEl.textContent = '\u29d6 Translating\u2026';
-  trEl.classList.add('visible');
-
-  try {
-    const r = await fetch('/api/translate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: S.paragraphs[index], source: 'auto', target: S.settings.lang })
-    });
-    const data = await r.json();
-    const result = data.translated || data.error || '(error)';
-    S.translationCache[index] = result;
-    trEl.textContent = result;
-    trB.classList.remove('is-loading');
-    trB.classList.add('is-translated');
-  } catch {
-    trEl.textContent = '(translation error)';
-    trB.classList.remove('is-loading');
-  }
-}
-
 // ── Paragraph navigation ───────────────────────────────────────────────────
 function setActive(index) {
   document.querySelectorAll('.para-block').forEach((el, i) => {
@@ -949,6 +933,7 @@ function setActive(index) {
   });
   S.currentIndex = index;
   updateProgress();
+  ensureTranslations(index);
   if (S.autoScroll) scrollToActive();
 }
 
@@ -969,7 +954,11 @@ function showLoading(v) {
   loadingInd.style.display = v ? 'inline' : 'none';
 }
 
+// Settings an audio clip was generated with; clips made with other settings are discarded.
+const ttsSig = () => `${S.settings.voice}|${S.settings.rate}|${S.settings.pitch}`;
+
 async function fetchAudio(text) {
+  const sig = ttsSig();
   const r = await fetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -980,10 +969,32 @@ async function fetchAudio(text) {
       pitch: S.settings.pitch,
     })
   });
-  if (!r.ok) throw new Error('TTS failed');
-  const blob = await r.blob();
-  const url  = URL.createObjectURL(blob);
-  return new Audio(url);
+  if (!r.ok) {
+    // Show the server's own explanation instead of a generic "failed".
+    let msg = `Speech failed (HTTP ${r.status})`;
+    try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (_) {}
+    const err = new Error(msg);
+    err.status = r.status;
+    throw err;
+  }
+  const blob  = await r.blob();
+  const url   = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  audio._sig  = sig;
+  audio.addEventListener('ended', () => URL.revokeObjectURL(url), { once: true });
+  return audio;
+}
+
+// One retry for transient failures; a 4xx (bad request) will not improve.
+async function fetchAudioWithRetry(text, token) {
+  try {
+    return await fetchAudio(text);
+  } catch (e) {
+    if (e.status && e.status < 500 && e.status !== 429) throw e;
+    await sleep(1200);
+    if (token !== S.playToken) throw e;      // stopped or moved on meanwhile: no second request
+    return await fetchAudio(text);
+  }
 }
 
 async function playFromIndex(index) {
@@ -995,6 +1006,7 @@ async function playFromIndex(index) {
     return;
   }
 
+  const token = ++S.playToken;   // any older request that is still loading becomes stale
   setActive(index);
   S.isPlaying = true;
   S.isPaused  = false;
@@ -1002,31 +1014,29 @@ async function playFromIndex(index) {
   syncAllInlinePlayBtns();
   showLoading(true);
 
-  // Auto-translate current paragraph if global translation is on
-  if (S.translateEnabled && !S.translationCache[index]) {
-    translateParagraph(index);
-  }
-
   let audio;
-  if (S.preloaded && S.preloaded.index === index) {
+  if (S.preloaded && S.preloaded.index === index && S.preloaded.audio._sig === ttsSig()) {
     audio = S.preloaded.audio;
     S.preloaded = null;
   } else {
     try {
-      audio = await fetchAudio(S.paragraphs[index]);
+      audio = await fetchAudioWithRetry(S.paragraphs[index], token);
     } catch (e) {
-      toast('\u26a0\ufe0f Audio error, skipping');
+      if (token !== S.playToken) return;      // stopped or moved on while loading
       showLoading(false);
-      if (S.isPlaying) playFromIndex(index + 1);
+      stopAudio();                             // do not race through the whole book on errors
+      setActive(index);
+      toast('\u26a0\ufe0f ' + e.message, 7000);
       return;
     }
+    if (token !== S.playToken) return;        // stopped or moved on while loading
   }
 
   showLoading(false);
   S.audioQueue = audio;
 
   audio.onended = () => {
-    if (S.isPlaying && !S.isPaused) playFromIndex(index + 1);
+    if (S.isPlaying && !S.isPaused && token === S.playToken) playFromIndex(index + 1);
   };
   audio.play();
 
@@ -1036,13 +1046,16 @@ async function playFromIndex(index) {
 async function preloadNext(index) {
   if (index >= S.paragraphs.length) return;
   if (S.preloaded?.index === index) return;
+  const sig = ttsSig();
   try {
     const audio = await fetchAudio(S.paragraphs[index]);
-    S.preloaded = { audio, index };
-  } catch (_) {}
+    // keep it only if the reader is still right before this paragraph, same voice settings
+    if (sig === ttsSig() && S.currentIndex + 1 === index) S.preloaded = { audio, index };
+  } catch (_) { /* the real request reports the error */ }
 }
 
 function stopAudio() {
+  S.playToken++;
   if (S.audioQueue) {
     S.audioQueue.pause();
     S.audioQueue.onended = null;
@@ -1125,70 +1138,317 @@ $('progressBar').addEventListener('click', e => {
 });
 
 // ── Translation ────────────────────────────────────────────────────────────
-async function translateParagraph(index) {
-  if (S.translationCache[index] !== undefined) {
-    showTranslation(index, S.translationCache[index]);
-    return;
-  }
-  const el = $(`tr-${index}`);
-  if (el) el.textContent = '⏳ Translating…';
+// Every translated paragraph is a separate request to a rate-limited service
+// (the free Google endpoint allows roughly 5 requests per second per IP).
+// So requests never run in parallel: they go through ONE queue, one at a time,
+// with a pause in between, back-off after HTTP 429 and a persistent cache.
+const TR = {
+  minGap: 400,        // ms between two requests
+  maxRetries: 3,      // attempts per paragraph after HTTP 429
+  ahead: 3,           // paragraphs translated ahead of the active one
+  queue: [],          // waiting jobs
+  pending: new Set(), // "lang|index" of jobs that are queued or in flight
+  running: false,
+  pausedUntil: 0,     // back-off deadline after HTTP 429
+  batch: null,        // { total, left: Set, failed } while "Translate all" runs
+  storeKey: 'readaloud.translations.v1',
+  storeMax: 2000,
+};
 
+// Finished translations survive reloads, so a paragraph is requested only once.
+const trStore = (() => {
+  let data = {}, dirty = false, timer = null;
+  try { data = JSON.parse(localStorage.getItem(TR.storeKey) || '{}') || {}; } catch (_) { data = {}; }
+  function flush() {
+    timer = null;
+    if (!dirty) return;
+    dirty = false;
+    const keys = Object.keys(data);
+    for (const k of keys.slice(0, Math.max(0, keys.length - TR.storeMax))) delete data[k];
+    try { localStorage.setItem(TR.storeKey, JSON.stringify(data)); } catch (_) { /* full or blocked: keep working in memory */ }
+  }
+  return {
+    get: k => data[k],
+    set(k, v) { data[k] = v; dirty = true; if (!timer) timer = setTimeout(flush, 1500); },
+    flush,
+  };
+})();
+window.addEventListener('pagehide', () => trStore.flush());
+
+function trHash(s) {                       // FNV-1a, 32 bit
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36) + '.' + s.length;
+}
+const trKey = (lang, text) => `${lang}|${trHash(text)}`;
+
+// ── what the reader sees ──
+const trNode   = i => $(`tr-${i}`);
+const trButton = i => $(`pib-tr-${i}`);
+
+function setTrLoading(index) {
+  const el = trNode(index), btn = trButton(index);
+  if (el)  { el.textContent = '\u23f3\u2026'; el.classList.remove('is-error'); el.classList.add('visible', 'is-loading'); }
+  if (btn) { btn.classList.remove('is-error'); btn.classList.add('is-loading'); }
+}
+function setTrError(index, message) {
+  const el = trNode(index), btn = trButton(index);
+  if (el)  { el.textContent = '\u26a0 ' + message; el.classList.remove('is-loading'); el.classList.add('visible', 'is-error'); }
+  if (btn) { btn.classList.remove('is-loading'); btn.classList.add('is-error'); }
+}
+function showTranslation(index, text) {
+  const el = trNode(index), btn = trButton(index);
+  if (el)  { el.textContent = text; el.classList.remove('is-loading', 'is-error'); el.classList.add('visible'); }
+  if (btn) { btn.classList.remove('is-loading', 'is-error'); btn.classList.add('is-translated'); }
+}
+
+// ── queue ──
+async function trFetch(text, lang) {
   try {
     const r = await fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text:   S.paragraphs[index],
-        source: 'auto',
-        target: S.settings.lang,
-      })
+      body: JSON.stringify({ text, source: 'auto', target: lang }),
     });
-    const data = await r.json();
-    const translated = data.translated || data.error || '(error)';
-    S.translationCache[index] = translated;
-    showTranslation(index, translated);
+    let data = {};
+    try { data = await r.json(); } catch (_) {}
+    if (r.ok && typeof data.translated === 'string') return { ok: true, text: data.translated };
+    return {
+      ok: false, status: r.status, code: data.code, retryAfter: data.retry_after,
+      message: data.error || `Translation failed (HTTP ${r.status})`,
+    };
   } catch (e) {
-    if (el) el.textContent = '(translation error)';
+    return { ok: false, status: 0, code: 'network', message: 'Network error: ' + e.message };
   }
 }
 
-function showTranslation(index, text) {
-  const el  = $(`tr-${index}`);
-  const trB = $(`pib-tr-${index}`);
-  if (el)  { el.textContent = text; el.classList.add('visible'); }
-  if (trB) { trB.classList.remove('is-loading'); trB.classList.add('is-translated'); }
+// priority: higher goes first. explicit: the reader asked for this paragraph.
+// quiet: part of "Translate all" (no placeholder on screen).
+function trEnqueue(index, { priority = 0, explicit = false, quiet = false } = {}) {
+  const text = S.paragraphs[index];
+  if (text === undefined) return;
+
+  if (S.translationCache[index] !== undefined) {
+    if (explicit) showTranslation(index, S.translationCache[index]);
+    return;
+  }
+  const lang = S.settings.lang;
+  const key = trKey(lang, text);
+  const stored = trStore.get(key);
+  if (stored !== undefined) {
+    S.translationCache[index] = stored;
+    if (explicit || S.translateEnabled) showTranslation(index, stored);
+    return;
+  }
+
+  const id = `${key}|${index}`;             // the text is part of the id: index 0 of another book is another job
+  if (TR.pending.has(id)) {                 // already waiting (or in flight): only raise its rank
+    const waiting = TR.queue.find(j => j.id === id);
+    if (waiting) {
+      waiting.priority = Math.max(waiting.priority, priority);
+      waiting.explicit = waiting.explicit || explicit;
+      waiting.quiet    = waiting.quiet && quiet;
+      if (explicit) setTrLoading(index);
+    }
+    return;
+  }
+
+  TR.pending.add(id);
+  TR.queue.push({ id, index, text, lang, priority, explicit, quiet, tries: 0 });
+  if (explicit || (!quiet && S.translateEnabled)) setTrLoading(index);
+  trPump();
+}
+
+async function trPump() {
+  if (TR.running) return;
+  TR.running = true;
+  try {
+    while (TR.queue.length) {
+      const wait = TR.pausedUntil - Date.now();
+      if (wait > 0) await sleep(wait);
+      if (!TR.queue.length) break;          // cleared while we were waiting
+      let best = 0;                         // highest priority first, first come first served among equals
+      for (let k = 1; k < TR.queue.length; k++) {
+        if (TR.queue[k].priority > TR.queue[best].priority) best = k;
+      }
+      const job = TR.queue.splice(best, 1)[0];
+      await trRun(job);
+      await sleep(TR.minGap);
+    }
+  } finally {
+    TR.running = false;
+  }
+}
+
+async function trRun(job) {
+  const text = job.text;
+  if (job.lang !== S.settings.lang || S.paragraphs[job.index] !== text) {   // language or book changed while waiting
+    TR.pending.delete(job.id);
+    return;
+  }
+
+  const res = await trFetch(text, job.lang);
+
+  if (res.ok) {
+    TR.pending.delete(job.id);
+    trStore.set(trKey(job.lang, text), res.text);
+    if (job.lang === S.settings.lang && S.paragraphs[job.index] === text) {
+      S.translationCache[job.index] = res.text;
+      if (job.explicit || S.translateEnabled) showTranslation(job.index, res.text);
+      trBatchDone(job.index);
+    }
+    return;
+  }
+
+  if (res.status === 429 || res.code === 'rate_limited') {
+    job.tries += 1;
+    const delay = Math.min(60000, res.retryAfter ? res.retryAfter * 1000 : 4000 * 2 ** (job.tries - 1));
+    TR.pausedUntil = Date.now() + delay;
+    if (job.tries <= TR.maxRetries) {
+      TR.queue.unshift(job);                // same paragraph again once the pause is over
+      toast(`Translation service is rate-limiting requests. Pausing ${Math.round(delay / 1000)} s\u2026`, Math.min(delay, 5000));
+      return;
+    }
+    // Still limited after several attempts: stop hammering, fail everything that waits.
+    TR.pending.delete(job.id);
+    trFailJob(job, res.message);
+    TR.queue.splice(0).forEach(j => { TR.pending.delete(j.id); trFailJob(j, res.message); });
+    toast('Translation is rate-limited right now. Try again in a minute.', 6000);
+    return;
+  }
+
+  TR.pending.delete(job.id);
+  trFailJob(job, res.message);              // errors are shown, never cached as a translation
+}
+
+function trFailJob(job, message) {
+  const onScreen = job.lang === S.settings.lang && S.paragraphs[job.index] !== undefined;
+  if (onScreen && !job.quiet && (job.explicit || S.translateEnabled)) setTrError(job.index, message);
+  if (TR.batch && TR.batch.left.delete(job.index)) { TR.batch.failed += 1; trBatchCheck(); }
+}
+
+function trCancelWhere(pred) {
+  TR.queue = TR.queue.filter(job => {
+    if (!pred(job)) return true;
+    TR.pending.delete(job.id);
+    const el = trNode(job.index), btn = trButton(job.index);
+    if (el && el.classList.contains('is-loading')) { el.textContent = ''; el.classList.remove('is-loading'); }
+    if (btn) btn.classList.remove('is-loading');
+    return false;
+  });
+}
+function trCancelAll() {
+  trCancelWhere(() => true);
+  TR.batch = null;
+  updateBatchBtn();
+}
+
+// ── "Translate all" ──
+function updateBatchBtn() {
+  const btn = $('translateAllBtn');
+  if (!btn) return;
+  btn.textContent = TR.batch
+    ? `Stop translating (${TR.batch.total - TR.batch.left.size}/${TR.batch.total})`
+    : 'Translate all paragraphs';
+}
+function trBatchDone(index) {
+  if (TR.batch && TR.batch.left.delete(index)) trBatchCheck();
+}
+function trBatchCheck() {
+  updateBatchBtn();
+  if (TR.batch && TR.batch.left.size === 0) {
+    const b = TR.batch;
+    TR.batch = null;
+    updateBatchBtn();
+    const ok = b.total - b.failed;
+    toast(b.failed ? `Translated ${ok} of ${b.total} paragraphs (${b.failed} failed)`
+                   : `\u2705 Translated ${ok} paragraphs`, 5000);
+  }
+}
+
+// ── entry points used by the rest of the UI ──
+function trHydrate() {                      // show what is already in the local cache
+  const lang = S.settings.lang;
+  S.paragraphs.forEach((text, i) => {
+    if (S.translationCache[i] !== undefined) return;
+    const stored = trStore.get(trKey(lang, text));
+    if (stored === undefined) return;
+    S.translationCache[i] = stored;
+    if (S.translateEnabled) showTranslation(i, stored);
+  });
+}
+
+function ensureTranslations(index) {        // active paragraph + a few ahead, never the whole book
+  if (!S.translateEnabled || !S.paragraphs.length) return;
+  trCancelWhere(j => !j.explicit && !j.quiet && (j.index < index || j.index > index + TR.ahead));
+  for (let k = 0; k <= TR.ahead && index + k < S.paragraphs.length; k++) {
+    trEnqueue(index + k, { priority: 100 - k });
+  }
+}
+
+function translateParagraphInline(index) {  // the 🌍 button
+  const el = trNode(index);
+  if (el) el.classList.add('visible');
+  trEnqueue(index, { priority: 1000, explicit: true });
 }
 
 transToggle.addEventListener('click', () => {
   S.translateEnabled = !S.translateEnabled;
   transToggle.classList.toggle('on', S.translateEnabled);
-
-  document.querySelectorAll('.para-translation').forEach((el, i) => {
-    if (S.translateEnabled) {
+  if (S.translateEnabled) {
+    trHydrate();
+    document.querySelectorAll('.para-translation').forEach((el, i) => {
       el.classList.add('visible');
-      if (!S.translationCache[i]) translateParagraph(i);
-      else el.textContent = S.translationCache[i];
-    } else {
-      el.classList.remove('visible');
-    }
-  });
+      if (S.translationCache[i] !== undefined) showTranslation(i, S.translationCache[i]);
+    });
+    ensureTranslations(S.currentIndex);
+  } else {
+    document.querySelectorAll('.para-translation').forEach(el => el.classList.remove('visible'));
+    trCancelWhere(j => !j.explicit && !j.quiet);
+  }
 });
 
-$('translateAllBtn').addEventListener('click', async () => {
-  toast('Translating all paragraphs…', 4000);
-  for (let i = 0; i < S.paragraphs.length; i++) {
-    if (!S.translationCache[i]) await translateParagraph(i);
+$('translateAllBtn').addEventListener('click', () => {
+  if (TR.batch) {                           // second click stops the run
+    trCancelWhere(j => j.quiet);
+    TR.batch = null;
+    updateBatchBtn();
+    toast('Stopped. Translations finished so far are kept.', 3500);
+    return;
   }
-  toast('✅ All translated');
+  if (!S.paragraphs.length) { toast('Open a book first'); return; }
+
+  trHydrate();
+  const todo = [];
+  for (let i = 0; i < S.paragraphs.length; i++) {
+    if (S.translationCache[i] === undefined) todo.push(i);
+  }
+  if (!todo.length) {
+    if (!S.translateEnabled) transToggle.click();
+    toast('\u2705 Everything is already translated');
+    return;
+  }
+  const minutes = Math.ceil(todo.length * (TR.minGap + 500) / 60000);
+  if (todo.length > 150 && !confirm(
+    `Translate ${todo.length} paragraphs?\n\nThey are sent one at a time (roughly ${minutes} min) ` +
+    `and the free translation service may rate-limit you.`)) return;
+
+  if (!S.translateEnabled) transToggle.click();   // show translations as they arrive
+  TR.batch = { total: todo.length, left: new Set(todo), failed: 0 };
+  updateBatchBtn();
+  todo.forEach(i => trEnqueue(i, { priority: 0, quiet: true }));
 });
 
 langSelect.addEventListener('change', () => {
   S.settings.lang = langSelect.value;
+  trCancelAll();                            // queued jobs are for the old language
   S.translationCache = {};
-  document.querySelectorAll('.para-translation').forEach(el => { el.textContent = ''; });
-  if (S.translateEnabled) {
-    document.querySelectorAll('.para-block').forEach((_, i) => translateParagraph(i));
-  }
+  document.querySelectorAll('.para-translation').forEach(el => {
+    el.textContent = '';
+    el.classList.remove('is-loading', 'is-error');
+  });
+  document.querySelectorAll('.pib-tr').forEach(b => b.classList.remove('is-translated', 'is-loading', 'is-error'));
+  if (S.translateEnabled) { trHydrate(); ensureTranslations(S.currentIndex); }
 });
 
 // ── Settings controls ─────────────────────────────────────────────────────
