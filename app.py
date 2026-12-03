@@ -2,19 +2,27 @@
 ReadAloud - Flask backend (runs locally, on Vercel and on Railway).
 
 Speech:      edge-tts (Microsoft Edge "Read Aloud" neural voices)
-Translation: Google web translate through deep-translator (default, no key),
-             or Azure Translator when AZURE_TRANSLATOR_KEY is set:
-               AZURE_TRANSLATOR_KEY      subscription key
-               AZURE_TRANSLATOR_REGION   resource region, e.g. westeurope
-                                         (leave empty for a global resource)
-               AZURE_TRANSLATOR_ENDPOINT optional, default
-                                         https://api.cognitive.microsofttranslator.com
+Translation: Azure Translator (official, needs a key) and/or the unofficial
+             Google web page. Each one has a circuit breaker: after HTTP 429 it
+             is left alone for a while instead of being hit again.
 
-Diagnostics: GET /api/health          -> installed edge-tts version, provider
-             GET /api/health?probe=1  -> also runs one tiny speech request
+Environment variables (all optional):
+  AZURE_TRANSLATOR_KEY       subscription key; enables Azure Translator
+  AZURE_TRANSLATOR_REGION    region of the resource, e.g. westeurope
+                             (empty for a global resource)
+  AZURE_TRANSLATOR_ENDPOINT  default https://api.cognitive.microsofttranslator.com
+  TRANSLATE_PROVIDERS        order in which providers are tried,
+                             default "azure,google" (azure needs the key)
+  TRANSLATE_FORCE_IPV4       1 = connect to Google over IPv4 only
+
+Diagnostics:
+  GET /api/health                 installed edge-tts, providers, active pauses
+  GET /api/health?translate=1     also sends one sentence through each provider
+  GET /api/health?probe=1         also runs one tiny speech request
 """
 
 import asyncio
+import math
 import os
 import re
 import sys
@@ -29,8 +37,7 @@ from importlib.metadata import PackageNotFoundError, version as pkg_version
 import aiohttp
 import edge_tts
 import requests
-from deep_translator import GoogleTranslator
-from deep_translator.exceptions import TooManyRequests
+from bs4 import BeautifulSoup
 from edge_tts.exceptions import NoAudioReceived
 from flask import Flask, Response, jsonify, render_template, request
 
@@ -337,8 +344,20 @@ def load_voices() -> dict:
 
 
 # ── translation ───────────────────────────────────────────────────────────────
+#
+# Google: the unofficial page translate.google.com/m. No key and no documented
+#         quota; it answers HTTP 429 when it decides to stop serving a client.
+# Azure:  the official Azure Translator API (key required, free tier F0).
+#
+# Each provider sits behind a circuit breaker: after an HTTP 429 it is not
+# called again until a cool-down has passed. Requests that cannot succeed are
+# not sent, and the block does not get longer because of them.
 
-TRANSLATE_CHUNK = 4500  # deep-translator accepts at most 5000 characters per call
+TRANSLATE_CHUNK = 4500      # characters per request
+HTTP_TIMEOUT = (5, 12)      # (connect, read) seconds: never wait forever
+GOOGLE_URL = "https://translate.google.com/m"
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
 _LANG_RE = re.compile(r"^(auto|[A-Za-z]{2,3}(-[A-Za-z]{2,4})?)$")
 _AZURE_CODES = {"zh-CN": "zh-Hans", "zh-TW": "zh-Hant"}
 
@@ -356,30 +375,83 @@ class TranslateError(Exception):
         self.retry_after = retry_after
 
 
-def translate_provider() -> str:
-    return "azure" if os.environ.get("AZURE_TRANSLATOR_KEY") else "google"
+def _exc_summary(exc: Exception) -> str:
+    """Root cause of a requests error in one short line (proxy, DNS, timeout ...)."""
+    reason = exc
+    for _ in range(4):
+        nxt = getattr(reason, "reason", None)
+        if nxt is None and reason.args and isinstance(reason.args[0], Exception):
+            nxt = reason.args[0]
+        if nxt is None:
+            break
+        reason = nxt
+    text = re.sub(r"<[^>]*object at 0x[0-9A-Fa-f]+>:?\s*", "", str(reason))
+    return f"{type(reason).__name__}: {' '.join(text.split())[:140]}"
 
 
-def _retry_after(headers, default: int = 30) -> int:
+def _retry_after_header(headers) -> int | None:
     try:
-        return max(1, min(int(headers.get("Retry-After", default)), 300))
+        return max(1, min(int(float(headers.get("Retry-After"))), 600))
     except (TypeError, ValueError):
-        return default
+        return None
+
+
+class _IPv4Adapter(requests.adapters.HTTPAdapter):
+    """Binds outgoing connections to an IPv4 address, which forces IPv4."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs["source_address"] = ("0.0.0.0", 0)
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def make_session(force_ipv4: bool = False) -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": BROWSER_UA,
+                            "Accept-Language": "en-US,en;q=0.9"})
+    if force_ipv4:
+        session.mount("https://", _IPv4Adapter())
+        session.mount("http://", _IPv4Adapter())
+    return session
+
+
+_session: requests.Session | None = None
+
+
+def _http() -> requests.Session:
+    global _session
+    if _session is None:
+        force = os.environ.get("TRANSLATE_FORCE_IPV4", "").strip().lower()
+        _session = make_session(force in ("1", "true", "yes", "on"))
+    return _session
 
 
 def _google_translate(text: str, source: str, target: str) -> str:
     try:
-        # An empty result means "nothing to translate" (already in the target
-        # language, digits only): keep the original text.
-        return GoogleTranslator(source=source, target=target).translate(text) or text
-    except TooManyRequests:
+        r = _http().get(GOOGLE_URL, params={"sl": source, "tl": target, "q": text},
+                        timeout=HTTP_TIMEOUT)
+    except requests.RequestException as exc:
         raise TranslateError(
-            "Google is rate-limiting this server (HTTP 429). Wait a minute and "
-            "try again, or set AZURE_TRANSLATOR_KEY to use Azure Translator.",
-            "rate_limited", 429, retry_after=30,
-        ) from None
-    except Exception as exc:  # network errors, parsing errors, unsupported language
-        raise TranslateError(f"{type(exc).__name__}: {exc}", "translate_failed", 502) from None
+            f"Google Translate is unreachable ({_exc_summary(exc)}).",
+            "translate_failed", 502) from None
+
+    if r.status_code == 429:
+        raise TranslateError("Google Translate answered HTTP 429 (too many requests).",
+                             "rate_limited", 429, retry_after=_retry_after_header(r.headers))
+    if r.status_code != 200:
+        raise TranslateError(f"Google Translate answered HTTP {r.status_code}.",
+                             "translate_failed", 502)
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    node = soup.find("div", {"class": "result-container"}) or soup.find("div", {"class": "t0"})
+    if node is None:
+        if "unusual traffic" in r.text.lower():
+            raise TranslateError("Google Translate asked for a CAPTCHA (unusual traffic).",
+                                 "rate_limited", 429)
+        raise TranslateError("Google Translate returned a page without a translation.",
+                             "translate_failed", 502)
+    # An empty result means "nothing to translate" (already in the target
+    # language, digits only): keep the original text.
+    return node.get_text(strip=True) or text
 
 
 def _azure_translate(text: str, source: str, target: str) -> str:
@@ -399,26 +471,86 @@ def _azure_translate(text: str, source: str, target: str) -> str:
 
     try:
         r = requests.post(f"{endpoint}/translate", params=params, headers=headers,
-                          json=[{"Text": text}], timeout=15)
+                          json=[{"Text": text}], timeout=HTTP_TIMEOUT)
     except requests.RequestException as exc:
-        raise TranslateError(f"Azure Translator is unreachable: {exc}",
-                             "translate_failed", 502) from None
+        raise TranslateError(
+            f"Azure Translator is unreachable ({_exc_summary(exc)}).",
+            "translate_failed", 502) from None
 
     if r.status_code == 429:
-        raise TranslateError("Azure Translator rate limit reached.", "rate_limited",
-                             429, retry_after=_retry_after(r.headers))
+        raise TranslateError("Azure Translator answered HTTP 429 (rate limit).",
+                             "rate_limited", 429, retry_after=_retry_after_header(r.headers))
     if r.status_code in (401, 403):
         raise TranslateError(
             "Azure Translator rejected the request: wrong key or region, or the "
             "monthly free quota is used up.", "translate_auth", 502)
     if not r.ok:
-        raise TranslateError(f"Azure Translator error: HTTP {r.status_code}",
+        raise TranslateError(f"Azure Translator answered HTTP {r.status_code}.",
                              "translate_failed", 502)
     try:
         return r.json()[0]["translations"][0]["text"]
     except (ValueError, KeyError, IndexError, TypeError):
         raise TranslateError("Unexpected response from Azure Translator.",
                              "translate_failed", 502) from None
+
+
+class Breaker:
+    """Circuit breaker for one provider.
+
+    The lock is held for the whole request on purpose. If it only guarded the
+    state, several concurrent requests would all pass the check before the
+    first one fails and would all reach the provider. The request has a
+    timeout, so the lock is never held for long.
+    """
+
+    def __init__(self, name: str, base_cooldown: int = 45, max_cooldown: int = 300):
+        self.name = name
+        self.base = base_cooldown
+        self.max = max_cooldown
+        self.lock = threading.Lock()
+        self.blocked_until = 0.0      # time.monotonic() value
+        self.strikes = 0              # consecutive HTTP 429 answers
+
+    def remaining(self) -> int:
+        return max(0, math.ceil(self.blocked_until - time.monotonic()))
+
+    def run(self, fn, *args):
+        with self.lock:
+            wait = self.remaining()
+            if wait:
+                raise TranslateError(
+                    f"{self.name} is paused after HTTP 429. Retry in {wait} s.",
+                    "rate_limited", 429, retry_after=wait)
+            try:
+                result = fn(*args)
+            except TranslateError as exc:
+                if exc.code != "rate_limited":
+                    raise
+                self.strikes += 1
+                # The provider's own Retry-After wins; otherwise 45 s, 90 s, 180 s, 300 s.
+                cooldown = exc.retry_after or min(self.max, self.base * 2 ** (self.strikes - 1))
+                self.blocked_until = time.monotonic() + cooldown
+                raise TranslateError(f"{exc} Paused for {cooldown} s.", "rate_limited",
+                                     429, retry_after=cooldown) from None
+            self.strikes = 0
+            return result
+
+
+PROVIDERS = {"azure": _azure_translate, "google": _google_translate}
+BREAKERS = {"azure": Breaker("Azure Translator"), "google": Breaker("Google Translate")}
+
+
+def provider_names() -> list[str]:
+    """Providers in the order they are tried (TRANSLATE_PROVIDERS, default 'azure,google')."""
+    names: list[str] = []
+    for raw in os.environ.get("TRANSLATE_PROVIDERS", "azure,google").split(","):
+        name = raw.strip().lower()
+        if name not in PROVIDERS or name in names:
+            continue
+        if name == "azure" and not os.environ.get("AZURE_TRANSLATOR_KEY"):
+            continue
+        names.append(name)
+    return names or ["google"]
 
 
 def split_for_translation(text: str, limit: int = TRANSLATE_CHUNK) -> list[str]:
@@ -442,25 +574,64 @@ def split_for_translation(text: str, limit: int = TRANSLATE_CHUNK) -> list[str]:
     return pieces
 
 
+def _translate_with(name: str, text: str, source: str, target: str) -> str:
+    pieces = [text] if len(text) <= TRANSLATE_CHUNK else split_for_translation(text)
+    return " ".join(PROVIDERS[name](p, source, target) for p in pieces).strip()
+
+
+def _combine_failures(failures: list[TranslateError]) -> TranslateError:
+    message = " ".join(str(f) for f in failures)
+    if all(f.code == "rate_limited" for f in failures):
+        if "azure" not in provider_names():
+            message += (" Setting AZURE_TRANSLATOR_KEY switches translation to "
+                        "Azure Translator, which does not depend on Google.")
+        waits = [f.retry_after for f in failures if f.retry_after]
+        return TranslateError(message, "rate_limited", 429,
+                              retry_after=min(waits) if waits else None)
+    code = next((f.code for f in failures if f.code != "rate_limited"), "translate_failed")
+    return TranslateError(message, code, 502)
+
+
 def translate_text(text: str, source: str, target: str) -> tuple[str, str, bool]:
-    """Return (translation, provider, served_from_cache)."""
-    provider = translate_provider()
-    key = (provider, source, target, text)
+    """Return (translation, provider that produced it, served_from_cache)."""
+    key = (source, target, text)
     with _tr_cache_lock:
         hit = _tr_cache.get(key)
         if hit is not None:
             _tr_cache.move_to_end(key)
-            return hit, provider, True
+            return hit[0], hit[1], True
 
-    backend = _azure_translate if provider == "azure" else _google_translate
-    pieces = [text] if len(text) <= TRANSLATE_CHUNK else split_for_translation(text)
-    translated = " ".join(backend(p, source, target) for p in pieces).strip()
+    failures: list[TranslateError] = []
+    for name in provider_names():
+        try:
+            translated = BREAKERS[name].run(_translate_with, name, text, source, target)
+        except TranslateError as exc:
+            failures.append(exc)
+            continue
+        with _tr_cache_lock:
+            _tr_cache[key] = (translated, name)
+            while len(_tr_cache) > _TR_CACHE_MAX:
+                _tr_cache.popitem(last=False)
+        return translated, name, False
+    raise _combine_failures(failures)
 
-    with _tr_cache_lock:
-        _tr_cache[key] = translated
-        while len(_tr_cache) > _TR_CACHE_MAX:
-            _tr_cache.popitem(last=False)
-    return translated, provider, False
+
+def probe_translators(sample: str = "Hello, how are you today?", target: str = "ru") -> dict:
+    """Send one short sentence through every configured provider (breakers apply)."""
+    report = {}
+    for name in provider_names():
+        started = time.time()
+        try:
+            text = BREAKERS[name].run(PROVIDERS[name], sample, "auto", target)
+            report[name] = {"ok": True, "seconds": round(time.time() - started, 2),
+                            "sample": text}
+        except TranslateError as exc:
+            report[name] = {"ok": False, "code": exc.code, "error": str(exc),
+                            "retry_after": exc.retry_after}
+        except Exception as exc:
+            report[name] = {"ok": False, "code": "internal",
+                            "error": f"{type(exc).__name__}: {exc}"}
+    return report
 
 
 # ── routes ────────────────────────────────────────────────────────────────────
@@ -476,8 +647,12 @@ def health():
         "ok": True,
         "edge_tts": edge_tts_version(),
         "python": sys.version.split()[0],
-        "translate_provider": translate_provider(),
+        "translate_providers": provider_names(),
+        "translate_paused_s": {n: BREAKERS[n].remaining() for n in provider_names()
+                               if BREAKERS[n].remaining()},
     }
+    if request.args.get("translate"):
+        info["translate_probe"] = probe_translators()
     if request.args.get("probe"):
         started = time.time()
         try:
@@ -571,7 +746,7 @@ def translate():
     target = data.get("target") or "ru"
 
     if not text:
-        return jsonify({"translated": "", "provider": translate_provider()})
+        return jsonify({"translated": "", "provider": provider_names()[0]})
     if not (isinstance(source, str) and isinstance(target, str)
             and _LANG_RE.match(source) and _LANG_RE.match(target)):
         return json_error("Invalid language code", "bad_request", 400)
