@@ -390,6 +390,23 @@ select:focus { border-color: var(--accent); }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ── Saved book card ── */
+.resume-card {
+  display: none; align-items: center; gap: 12px; margin: 14px 0 18px;
+  padding: 14px 16px; border-radius: 10px;
+  background: var(--hl-bg); border: 1px solid var(--hl-border);
+}
+.resume-card.visible { display: flex; }
+.resume-info { flex: 1; min-width: 0; }
+.resume-label { font-size: .68rem; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: .08em; }
+.resume-title { font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.resume-meta  { font-size: .8rem; color: var(--text-muted); margin-top: 2px; }
+.btn-resume {
+  padding: 9px 16px; border-radius: 8px; background: var(--accent); color: #0f0f1a;
+  font-weight: 700; font-size: .88rem; white-space: nowrap; transition: opacity var(--trans);
+}
+.btn-resume:hover { opacity: .9; }
+
 /* ── Responsive ── */
 @media (max-width: 600px) {
   #sidebar { width: 100%; border-left: none; border-top: 1px solid var(--border); }
@@ -413,6 +430,17 @@ select:focus { border-color: var(--accent); }
     <div id="importScreen">
       <div class="import-box">
         <h2>&#128214; Import Book</h2>
+
+        <!-- Book saved in this browser -->
+        <div class="resume-card" id="resumeCard">
+          <div class="resume-info">
+            <div class="resume-label">Saved on this device</div>
+            <div class="resume-title" id="resumeTitle"></div>
+            <div class="resume-meta" id="resumeMeta"></div>
+          </div>
+          <button class="btn-resume" id="resumeBtn">Continue &rarr;</button>
+          <button class="file-clear" id="resumeDeleteBtn" title="Forget this book">&#10005;</button>
+        </div>
 
         <!-- Tab switcher -->
         <div class="tab-row">
@@ -574,6 +602,8 @@ select:focus { border-color: var(--accent); }
 const S = {
   paragraphs: [],
   currentIndex: 0,
+  bookId: null,            // identity of the open book, see bookIdOf()
+  title: '',
   isPlaying: false,
   isPaused: false,
   autoScroll: true,
@@ -778,7 +808,7 @@ $('openFileBtn').addEventListener('click', async () => {
       $('openFileBtn').disabled = false;
       return;
     }
-    loadBook(data.paragraphs, data.title);
+    openBook(data.paragraphs, data.title);
   } catch (err) {
     $('uploadProgress').classList.remove('visible');
     $('openFileBtn').disabled = false;
@@ -799,28 +829,170 @@ $('startBtn').addEventListener('click', () => {
   const paras = splitParagraphs(raw);
   if (paras.length === 0) { toast('No readable paragraphs found'); return; }
   const title = $('titleInput').value.trim();
-  loadBook(paras, title);
+  openBook(paras, title);
 });
 
-function loadBook(paras, title) {
-  trCancelAll();                     // queued translations belong to the previous book
-  S.paragraphs = paras;
-  S.currentIndex = 0;
-  S.translationCache = {};
-  stopAudio();
-
-  bookTitle.value = title || '';
-  renderParagraphs();
-
+function showReader() {
   importScreen.style.display = 'none';
   readerScreen.style.display = 'block';
   controls.style.display    = 'flex';
   sidebar.classList.add('open');
+}
+
+// ── Saved book ─────────────────────────────────────────────────────────────
+// One book and the reading position survive a reload or a closed tab. The text
+// lives in IndexedDB (too big for localStorage). The position is a tiny record in
+// localStorage that is written synchronously on every paragraph change, so closing
+// the tab cannot lose it. Everything stays in this browser; nothing goes to the server.
+const SAVE = {
+  dbName: 'readaloud',
+  store: 'books',
+  key: 'active',
+  progressKey: 'readaloud.progress.v1',
+  dbPromise: null,
+  meta: null,          // { bookId, title, total } of the book that is stored in IndexedDB
+};
+
+function idb() {
+  if (!SAVE.dbPromise) {
+    SAVE.dbPromise = new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB is not available')); return; }
+      const req = indexedDB.open(SAVE.dbName, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(SAVE.store);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror   = () => reject(req.error || new Error('IndexedDB could not be opened'));
+      req.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+    });
+  }
+  return SAVE.dbPromise;
+}
+function idbRun(mode, fn) {
+  return idb().then(db => new Promise((resolve, reject) => {
+    const tx  = db.transaction(SAVE.store, mode);
+    const req = fn(tx.objectStore(SAVE.store));
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+  }));
+}
+const bookPut = rec => idbRun('readwrite', store => store.put(rec, SAVE.key));
+const bookGet = ()  => idbRun('readonly',  store => store.get(SAVE.key));
+const bookDel = ()  => idbRun('readwrite', store => store.delete(SAVE.key));
+
+// A book is identified by its title and its exact list of paragraphs. The reading
+// position is an index into that list, so a different parse is a different book.
+const bookIdOf = (title, paras) => trHash(`${title}\u0000${paras.length}\u0000${paras.join('\n')}`);
+
+function readProgress() {
+  try {
+    const p = JSON.parse(localStorage.getItem(SAVE.progressKey) || 'null');
+    return p && typeof p.bookId === 'string' && Number.isInteger(p.index) && p.index >= 0 ? p : null;
+  } catch (_) { return null; }
+}
+function saveProgress(index) {
+  if (!S.bookId || !SAVE.meta || SAVE.meta.bookId !== S.bookId) return;   // only the stored book has a position
+  try {
+    localStorage.setItem(SAVE.progressKey, JSON.stringify({
+      bookId: S.bookId, index, total: S.paragraphs.length, title: S.title, at: Date.now(),
+    }));
+  } catch (_) { /* storage full or blocked: reading still works */ }
+}
+
+function describeProgress(index, total) {
+  const pct = total > 1 ? Math.round(index / (total - 1) * 100) : 0;
+  return `Paragraph ${index + 1} of ${total} \u00b7 ${pct}%`;
+}
+function refreshResumeCard() {
+  const card = $('resumeCard');
+  const meta = SAVE.meta;
+  card.classList.toggle('visible', !!meta);
+  if (!meta) return;
+  const p = readProgress();
+  const index = p && p.bookId === meta.bookId ? Math.min(p.index, meta.total - 1) : 0;
+  $('resumeTitle').textContent = meta.title || 'Untitled';
+  $('resumeMeta').textContent  = describeProgress(index, meta.total);
+  $('resumeBtn').textContent   = S.bookId === meta.bookId && S.paragraphs.length ? 'Back to the book \u2192' : 'Continue \u2192';
+}
+
+function saveBookNow(id, title, paras) {
+  if (typeof indexedDB === 'undefined') return;        // this browser cannot store it: just read, as before
+  SAVE.meta = { bookId: id, title, total: paras.length };
+  saveProgress(S.currentIndex);
+  refreshResumeCard();
+  bookPut({ bookId: id, title, paragraphs: paras, savedAt: Date.now() })
+    .then(() => Promise.resolve(navigator.storage && navigator.storage.persist && navigator.storage.persist()).catch(() => {}))   // ask the browser not to evict it (it may decline)
+    .catch(err => {                                    // storage full or blocked: nothing is saved, so no position either
+      if (SAVE.meta && SAVE.meta.bookId === id) {
+        SAVE.meta = null;
+        const p = readProgress();
+        if (p && p.bookId === id) { try { localStorage.removeItem(SAVE.progressKey); } catch (_) {} }
+        refreshResumeCard();
+      }
+      toast('Could not save the book for later: ' + ((err && err.message) || err), 6000);
+    });
+}
+
+// Entry point for a freshly parsed or pasted book.
+function openBook(paras, title) {
+  title = title || '';
+  const id = bookIdOf(title, paras);
+  const saved = readProgress();
+  if (saved && saved.bookId === id) {                  // the same book again: carry on where you stopped
+    loadBook(paras, title, { id, index: saved.index, resumed: true });
+    if (!SAVE.meta || SAVE.meta.bookId !== id) saveBookNow(id, title, paras);
+    return;
+  }
+  if (saved && SAVE.meta && saved.index > 0 && !confirm(
+      `Replace \u00ab${saved.title || 'Untitled'}\u00bb (paragraph ${saved.index + 1} of ${saved.total}) with this book?\n\n` +
+      `Your place in the old book will be forgotten.`)) return;
+  loadBook(paras, title, { id });
+  saveBookNow(id, title, paras);
+}
+
+async function restoreSavedBook({ force = false } = {}) {
+  let rec;
+  try { rec = await bookGet(); } catch (_) { return; }   // IndexedDB unavailable or empty: stay on the import screen
+  if (!rec || !Array.isArray(rec.paragraphs) || !rec.paragraphs.length) return;
+  if (S.paragraphs.length && !force) return;             // a book was opened while we were reading the database
+  SAVE.meta = { bookId: rec.bookId, title: rec.title || '', total: rec.paragraphs.length };
+  const p = readProgress();
+  loadBook(rec.paragraphs, rec.title, { id: rec.bookId, index: p && p.bookId === rec.bookId ? p.index : 0, restored: true });
+}
+
+$('resumeBtn').addEventListener('click', () => {
+  if (S.bookId && SAVE.meta && S.bookId === SAVE.meta.bookId && S.paragraphs.length) showReader();
+  else restoreSavedBook({ force: true });
+});
+$('resumeDeleteBtn').addEventListener('click', async () => {
+  const meta = SAVE.meta;
+  if (!meta) return;
+  if (!confirm(`Forget \u00ab${meta.title || 'Untitled'}\u00bb?\n\nThe saved copy and your place in it are removed from this browser.`)) return;
+  SAVE.meta = null;                                      // stop writing the position right away
+  try { localStorage.removeItem(SAVE.progressKey); } catch (_) {}
+  try { await bookDel(); } catch (_) {}
+  refreshResumeCard();
+  toast('Saved book removed from this browser');
+});
+
+function loadBook(paras, title, opts = {}) {
+  trCancelAll();                     // queued translations belong to the previous book
+  S.paragraphs = paras;
+  S.title = title || '';
+  S.bookId = opts.id || bookIdOf(S.title, paras);
+  S.currentIndex = Math.max(0, Math.min(opts.index || 0, paras.length - 1));
+  S.translationCache = {};
+  stopAudio();
+
+  bookTitle.value = S.title;
+  renderParagraphs();
+  showReader();
 
   updateProgress();
   scrollToActive(false);
-  if (S.translateEnabled) { trHydrate(); ensureTranslations(0); }
-  toast(`📖 Loaded ${paras.length} paragraphs`);
+  saveProgress(S.currentIndex);
+  if (S.translateEnabled) { trHydrate(); ensureTranslations(S.currentIndex); }
+  if (opts.restored)     toast(`\ud83d\udcd6 Continuing from paragraph ${S.currentIndex + 1} of ${paras.length}`);
+  else if (opts.resumed) toast(`\ud83d\udcd6 Same book: continuing from paragraph ${S.currentIndex + 1} of ${paras.length}`);
+  else                   toast(`\ud83d\udcd6 Loaded ${paras.length} paragraphs`);
 }
 
 function renderParagraphs() {
@@ -828,7 +1000,7 @@ function renderParagraphs() {
   S.paragraphs.forEach((text, i) => {
     // ── block wrapper ──
     const block = document.createElement('div');
-    block.className = 'para-block' + (i === 0 ? ' active' : '');
+    block.className = 'para-block' + (i === S.currentIndex ? ' active' : '');
     block.dataset.index = i;
 
     // ── header row: number + inline buttons ──
@@ -932,6 +1104,7 @@ function setActive(index) {
     el.classList.toggle('active', i === index);
   });
   S.currentIndex = index;
+  saveProgress(index);
   updateProgress();
   ensureTranslations(index);
   if (S.autoScroll) scrollToActive();
@@ -1138,14 +1311,15 @@ $('progressBar').addEventListener('click', e => {
 });
 
 // ── Translation ────────────────────────────────────────────────────────────
-// Every translated paragraph is a separate request to a rate-limited service
-// (the free Google endpoint allows roughly 5 requests per second per IP).
+// Every translated paragraph is a separate request to a service that can answer HTTP 429.
+// The free Google page has no documented quota ("5 requests per second" is text from a
+// library's error message, not a Google figure), so these defaults are deliberately gentle.
 // So requests never run in parallel: they go through ONE queue, one at a time,
 // with a pause in between, back-off after HTTP 429 and a persistent cache.
 const TR = {
-  minGap: 400,        // ms between two requests
-  maxRetries: 3,      // attempts per paragraph after HTTP 429
-  ahead: 3,           // paragraphs translated ahead of the active one
+  minGap: 1500,       // ms between two requests
+  maxRetries: 0,      // automatic retries after HTTP 429 (0: show the error at once)
+  ahead: 0,           // paragraphs translated ahead of the active one (0: only the active one)
   queue: [],          // waiting jobs
   pending: new Set(), // "lang|index" of jobs that are queued or in flight
   running: false,
@@ -1487,6 +1661,7 @@ $('importBtn').addEventListener('click', () => {
   controls.style.display    = 'none';
   sidebar.classList.remove('open');
   importScreen.style.display = 'flex';
+  refreshResumeCard();
 });
 
 $('settingsBtn').addEventListener('click', () => {
@@ -1512,6 +1687,7 @@ document.addEventListener('keydown', e => {
 
 // ── Init ──────────────────────────────────────────────────────────────────
 loadVoices();
+restoreSavedBook();
 </script>
 </body>
 </html>
