@@ -345,8 +345,8 @@ def load_voices() -> dict:
 
 # ── translation ───────────────────────────────────────────────────────────────
 #
-# Google: the unofficial page translate.google.com/m. No key and no documented
-#         quota; it answers HTTP 429 when it decides to stop serving a client.
+# Google: unofficial endpoints (no key). Prefer the gtx JSON API
+#         (translate.googleapis.com) — the old /m page is frequently 429.
 # Azure:  the official Azure Translator API (key required, free tier F0).
 #
 # Each provider sits behind a circuit breaker: after an HTTP 429 it is not
@@ -355,7 +355,8 @@ def load_voices() -> dict:
 
 TRANSLATE_CHUNK = 4500      # characters per request
 HTTP_TIMEOUT = (5, 12)      # (connect, read) seconds: never wait forever
-GOOGLE_URL = "https://translate.google.com/m"
+GOOGLE_GTX_URL = "https://translate.googleapis.com/translate_a/single"
+GOOGLE_M_URL = "https://translate.google.com/m"
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
 _LANG_RE = re.compile(r"^(auto|[A-Za-z]{2,3}(-[A-Za-z]{2,4})?)$")
@@ -425,33 +426,98 @@ def _http() -> requests.Session:
     return _session
 
 
-def _google_translate(text: str, source: str, target: str) -> str:
+def _parse_gtx(data) -> str | None:
+    """Extract translation from translate.googleapis.com (client=gtx) JSON."""
     try:
-        r = _http().get(GOOGLE_URL, params={"sl": source, "tl": target, "q": text},
-                        timeout=HTTP_TIMEOUT)
+        return "".join(seg[0] for seg in data[0] if seg and seg[0]) or None
+    except (TypeError, IndexError, KeyError):
+        return None
+
+
+def _google_translate_gtx(text: str, source: str, target: str) -> str:
+    """Primary path: JSON endpoint that still works when /m is rate-limited."""
+    try:
+        r = _http().get(
+            GOOGLE_GTX_URL,
+            params={"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text},
+            timeout=HTTP_TIMEOUT,
+        )
     except requests.RequestException as exc:
         raise TranslateError(
-            f"Google Translate is unreachable ({_exc_summary(exc)}).",
+            f"Google Translate (gtx) is unreachable ({_exc_summary(exc)}).",
             "translate_failed", 502) from None
 
     if r.status_code == 429:
-        raise TranslateError("Google Translate answered HTTP 429 (too many requests).",
-                             "rate_limited", 429, retry_after=_retry_after_header(r.headers))
+        raise TranslateError(
+            "Google Translate (gtx) answered HTTP 429 (too many requests).",
+            "rate_limited", 429, retry_after=_retry_after_header(r.headers))
     if r.status_code != 200:
-        raise TranslateError(f"Google Translate answered HTTP {r.status_code}.",
-                             "translate_failed", 502)
+        raise TranslateError(
+            f"Google Translate (gtx) answered HTTP {r.status_code}.",
+            "translate_failed", 502)
+
+    try:
+        data = r.json()
+    except ValueError:
+        raise TranslateError(
+            "Google Translate (gtx) returned non-JSON response.",
+            "translate_failed", 502)
+
+    translated = _parse_gtx(data)
+    if translated is None:
+        raise TranslateError(
+            "Google Translate (gtx) returned a response without a translation.",
+            "translate_failed", 502)
+    return translated or text
+
+
+def _google_translate_m(text: str, source: str, target: str) -> str:
+    """Fallback: scrape the mobile page (often blocked with HTTP 429)."""
+    try:
+        r = _http().get(
+            GOOGLE_M_URL,
+            params={"sl": source, "tl": target, "q": text},
+            timeout=HTTP_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise TranslateError(
+            f"Google Translate (/m) is unreachable ({_exc_summary(exc)}).",
+            "translate_failed", 502) from None
+
+    if r.status_code == 429:
+        raise TranslateError(
+            "Google Translate (/m) answered HTTP 429 (too many requests).",
+            "rate_limited", 429, retry_after=_retry_after_header(r.headers))
+    if r.status_code != 200:
+        raise TranslateError(
+            f"Google Translate (/m) answered HTTP {r.status_code}.",
+            "translate_failed", 502)
 
     soup = BeautifulSoup(r.text, "html.parser")
     node = soup.find("div", {"class": "result-container"}) or soup.find("div", {"class": "t0"})
     if node is None:
         if "unusual traffic" in r.text.lower():
-            raise TranslateError("Google Translate asked for a CAPTCHA (unusual traffic).",
-                                 "rate_limited", 429)
-        raise TranslateError("Google Translate returned a page without a translation.",
-                             "translate_failed", 502)
-    # An empty result means "nothing to translate" (already in the target
-    # language, digits only): keep the original text.
+            raise TranslateError(
+                "Google Translate asked for a CAPTCHA (unusual traffic).",
+                "rate_limited", 429)
+        raise TranslateError(
+            "Google Translate (/m) returned a page without a translation.",
+            "translate_failed", 502)
     return node.get_text(strip=True) or text
+
+
+def _google_translate(text: str, source: str, target: str) -> str:
+    """Try gtx first (works when /m is blocked), fall back to /m only if gtx fails soft."""
+    try:
+        return _google_translate_gtx(text, source, target)
+    except TranslateError as primary:
+        # If gtx is rate-limited, do not bother with /m (it is usually blocked too).
+        if primary.code == "rate_limited":
+            raise
+        try:
+            return _google_translate_m(text, source, target)
+        except TranslateError:
+            raise primary from None
 
 
 def _azure_translate(text: str, source: str, target: str) -> str:
