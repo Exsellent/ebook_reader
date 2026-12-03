@@ -1,6 +1,5 @@
 flask>=3.0
 edge-tts>=7.4.2
-deep-translator>=1.11.4
 beautifulsoup4>=4.15.0
 requests>=2.32
 gunicorn>=26.0.0
